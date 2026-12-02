@@ -1,0 +1,17 @@
+{
+  "batch": "2026-autumn-session-07",
+  "task_post": {
+    "high": "urgent_repeater",
+    "low": "roving_operator"
+  },
+  "positions": {
+    "urgent_repeater": {"qualified": [[0, 20000]]},
+    "roving_operator": {"qualified": [[0, 20000]]}
+  },
+  "facilities": {
+    "repeater_bench": {"post": "urgent_repeater", "open": true}
+  },
+  "requirements": [
+    {"start": 1530, "end": 1730, "posts": ["urgent_repeater"]}
+  ]
+}

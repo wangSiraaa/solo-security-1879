@@ -7,6 +7,7 @@ import sys
 
 from .analyzer import analyze
 from .deliver import build_config, load_config, save_config, verify_fingerprints
+from .duty import build_certificate, evaluate
 from .interpreter import ReplayError, replay
 from .model import ISOLATED, SHARED
 from .parser import parse_board_file, parse_program_file
@@ -144,6 +145,64 @@ def _cmd_check(args) -> int:
     return 0
 
 
+def _cmd_duty(args) -> int:
+    cfg = load_config(args.config)
+    with open(args.events, "r", encoding="utf-8") as fh:
+        event_list = json.load(fh)
+    with open(args.sheet, "r", encoding="utf-8") as fh:
+        sheet = json.load(fh)
+    try:
+        result = replay(cfg, event_list, mode=args.mode, base_dir=args.base_dir)
+    except ReplayError as exc:
+        print(f"回放被拒绝: {exc}", file=sys.stderr)
+        return 3
+    report = evaluate(
+        result, sheet,
+        replay_batch=args.replay_batch,
+        drill_ended=args.drill_ended,
+        known_until=args.known_until,
+        complete=args.complete,
+    )
+    for occ in report.occupancies:
+        served = " ".join(f"[{a},{b})" for a, b in occ.served) or "—"
+        pre = " ".join(f"[{a},{b})" for a, b in occ.preempted) or "—"
+        print(f"#{occ.seq} {occ.level:4s} 到达={occ.arrival} 启动="
+              f"{occ.started if occ.started is not None else '-'} 完成="
+              f"{occ.finished if occ.finished is not None else '-'} "
+              f"被抢占={pre} 真正执行={served}")
+    print("-" * 72)
+    for post, ivs in sorted(report.effective.items()):
+        iv = " ".join(f"[{a},{b})" for a, b in ivs) or "—"
+        print(f"岗位 {post}: 真正在岗 {iv}")
+    for req in report.requirements:
+        print(f"要求 [{req.start},{req.end}) 岗位={req.posts}")
+        for a, b, st, w in req.segments:
+            print(f"    [{a},{b}) {st}" + (f"（{w}）" if w else ""))
+        if req.earliest_gap is not None:
+            print(f"    最早缺口 {req.earliest_gap}us")
+    print("-" * 72)
+    if report.reasons:
+        for r in report.reasons:
+            print(f"✗ {r}")
+    else:
+        print("要求区间均有岗位真正在服务。")
+    print(f"可继续: {'是' if report.can_continue else '否'}；"
+          f"可签值守单/释放钥匙: {'是' if report.signable else '否'}"
+          f"（演练结束={'是' if report.drill_ended else '否'}，"
+          f"批次一致={'是' if report.batch_ok else '否'}）")
+    if args.receipt:
+        if not report.signable:
+            print("拒绝生成闭班回执：尚有缺口或缺证，不得提前认定已覆满全过程。",
+                  file=sys.stderr)
+            return 2
+        cert = build_certificate(report)
+        with open(args.receipt, "w", encoding="utf-8") as fh:
+            json.dump(cert, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        print(f"已生成带证明的闭班逐段覆盖回执 {args.receipt}")
+    return 0 if report.can_continue else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fwstack",
@@ -176,6 +235,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("config")
     p.add_argument("--base-dir", default=".")
     p.set_defaults(func=_cmd_check)
+
+    p = sub.add_parser("duty", help="按值守轮值表核查真实处理器时段与逐段覆盖")
+    p.add_argument("config")
+    p.add_argument("events")
+    p.add_argument("sheet", help="值守材料 JSON（批次、任务→岗位、轮值要求、设施）")
+    p.add_argument("--mode")
+    p.add_argument("--base-dir", default=".")
+    p.add_argument("--replay-batch", help="本场回放的批次标识，用于核对终止件批次")
+    p.add_argument("--drill-ended", action="store_true", help="已确认演练结束，可据值守单释放钥匙")
+    p.add_argument("--known-until", type=int, help="实时排演：只据截至该时刻已确定的回放下结论")
+    p.add_argument("--complete", action="store_true", help="班末：回放已收齐，未落定时段算缺证")
+    p.add_argument("--receipt", help="可签字时输出闭班逐段覆盖回执 JSON")
+    p.set_defaults(func=_cmd_duty)
 
     args = parser.parse_args(argv)
     return args.func(args)

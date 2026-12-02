@@ -40,14 +40,45 @@
 ## 目录
 
 ```
-fwstack/            库代码（model/parser/analyzer/deliver/interpreter/cli）
+fwstack/            库代码（model/parser/analyzer/deliver/interpreter/duty/cli）
 examples/
   programs/         三份固件描述：基线 / 仅移动开放点的推迟版 / 宽区间版
   boards/           板卡描述：NANO、NANO_P（外设预留）、NANO_F（纯碎片）、MID（紧响应）
   events_baseline.json  短事件列
+  duty_sheet.json   值守材料：批次、任务→岗位、轮值要求、设施开关
   demo.py           三幕端到端演示
-tests/              17 个单元测试
+tests/              33 个单元测试
 ```
+
+## 值守覆盖核查（duty）
+
+回放只能告诉你任务“启动—完成”的墙钟跨度；若期间被更高级任务抢占，整段并非
+真正执行。`duty` 子命令把这段跨度里被抢占的子区间剥掉，得到**真实摸到处理器的
+时段**（half-open，含起时不含止时），再按已签的“任务→具名岗位”对应汇总成岗位
+在岗时段，最后对轮值表里要求的课程区间逐段给出结论：
+
+- `covered` — 区间内有允许的岗位真正在服务；
+- `uncovered` — 回放已确定该段无人（最早一段即**最早缺口**，退出码 2）；
+- `undetermined` — **缺证**：回放未确定（超出回放时限，或记录未落定），
+  既不代填为有人，也不代填为无人。
+
+```bash
+# 班末：回放已收齐，演练已结束，生成带证明的闭班逐段覆盖回执
+python3 -m fwstack.cli duty build/nano_sampler_shared.json \
+    examples/events_baseline.json examples/duty_sheet.json \
+    --mode SAMPLE --replay-batch 2026-autumn-session-07 \
+    --drill-ended --complete --receipt build/duty_receipt.json
+
+# 实时排演中途问能否继续：只据已知时段下结论，前方仍标缺证，不影响“可继续”
+python3 -m fwstack.cli duty build/nano_sampler_shared.json \
+    examples/events_baseline.json examples/duty_sheet.json \
+    --mode SAMPLE --replay-batch 2026-autumn-session-07 --known-until 1600
+```
+
+规则：轮值表与回执是“任务终止件”，**仅在同一批次**的回放上生效；批次不符时仍
+打印板端诊断，但不得据此签字或释放钥匙。演练未确认结束不释放钥匙；一次中间遗漏
+而最终回放确认完整时，以最终完整回放为准；未形成回执前不提前认定已覆满全过程。
+变更岗位或设施不能改写上一批的值守结论——换批次须重办。
 
 ## 快速上手
 

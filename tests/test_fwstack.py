@@ -6,6 +6,13 @@ import unittest
 
 from fwstack.analyzer import analyze
 from fwstack.deliver import build_config, load_config, save_config, verify_fingerprints
+from fwstack.duty import (
+    build_certificate,
+    evaluate,
+    intersect_intervals,
+    processor_occupancy,
+    subtract_intervals,
+)
 from fwstack.interpreter import ReplayError, replay
 from fwstack.model import ISOLATED, SHARED
 from fwstack.parser import ParseError, parse_board_file, parse_program_file
@@ -211,6 +218,195 @@ class ReplaySemanticsTests(unittest.TestCase):
         rep = replay(cfg, events, mode="SAMPLE", base_dir=ROOT)
         self.assertFalse(rep.ok)
         self.assertTrue(any("超过最晚响应" in v for v in rep.violations))
+
+
+class IntervalMathTests(unittest.TestCase):
+    def test_subtract_removes_nested_spans(self):
+        self.assertEqual(subtract_intervals(0, 100, [(30, 50)]), [(0, 30), (50, 100)])
+        self.assertEqual(subtract_intervals(0, 100, [(30, 50), (60, 70)]),
+                         [(0, 30), (50, 60), (70, 100)])
+
+    def test_intersect_and_half_open(self):
+        self.assertEqual(intersect_intervals([(0, 10)], [(5, 20)]), [(5, 10)])
+        # half-open：端点相接不算重叠
+        self.assertEqual(intersect_intervals([(0, 10)], [(10, 20)]), [])
+
+
+def _cfg(prog_path=None, stack=SHARED):
+    prog = parse_program_file(prog_path or PROG)
+    return build_config(analyze(prog, board("NANO")), stack)
+
+
+def _duty_sheet(lo, hi, posts, *, task_post=None, positions=None,
+                facilities=None, batch="B1"):
+    return {
+        "batch": batch,
+        "task_post": task_post or {"high": "urgent", "low": "nonurgent"},
+        "positions": positions or {},
+        "facilities": facilities or {},
+        "requirements": [{"start": lo, "end": hi, "posts": list(posts)}],
+    }
+
+
+class DutyOccupancyTests(unittest.TestCase):
+    """真实处理器时段：被更高级任务抢占的子区间要从墙钟跨度里剥掉。"""
+
+    def setUp(self):
+        self.cfg = _cfg()
+
+    def test_single_preemption_real_seconds(self):
+        # 引用示例：急务复读实际起于 1530、止于 1730；低速任务在 1530-1730 被抢占。
+        rep = replay(self.cfg, [
+            {"at": 1000, "level": "low"},
+            {"at": 1500, "level": "high"},
+            {"at": 1900, "level": "high"},
+        ], mode="SAMPLE", base_dir=ROOT)
+        occ = {o.seq: o for o in processor_occupancy(rep.records)}
+        self.assertEqual(occ[0].preempted, [(1530, 1730)])
+        self.assertEqual(occ[0].served, [(1110, 1530), (1730, 1910)])
+        self.assertEqual(occ[1].served, [(1530, 1730)])      # 急务自始至终独享
+        self.assertEqual(occ[1].resumes, [])
+
+    def test_double_preemption_and_resume(self):
+        rep = replay(self.cfg, [
+            {"at": 1000, "level": "low"},
+            {"at": 1300, "level": "high"},
+            {"at": 1600, "level": "high"},
+        ], mode="SAMPLE", base_dir=ROOT)
+        occ = {o.seq: o for o in processor_occupancy(rep.records)}
+        # 两次抢占合并成一整段，之后重返一次
+        self.assertEqual(occ[0].preempted, [(1530, 1930)])
+        self.assertEqual(occ[0].resumes, [1930])
+        self.assertEqual(occ[0].served, [(1110, 1530), (1930, 2110)])
+
+    def test_half_open_means_no_double_count(self):
+        rep = replay(self.cfg, [{"at": 1500, "level": "high"}],
+                     mode="SAMPLE", base_dir=ROOT)
+        occ = processor_occupancy(rep.records)[0]
+        # [a,b) 与 [b,c) 不重叠：总执行恰好等于跨度
+        total = sum(b - a for a, b in occ.served)
+        self.assertEqual(total, (occ.finished - occ.started))
+
+
+class DutyCoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _cfg()
+        self.rep = replay(self.cfg, [
+            {"at": 1000, "level": "low"},
+            {"at": 1500, "level": "high"},
+            {"at": 1900, "level": "high"},
+        ], mode="SAMPLE", base_dir=ROOT)
+
+    def test_urgent_alone_covers_its_own_interval(self):
+        rep = evaluate(self.rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="B1", drill_ended=True, complete=True)
+        self.assertTrue(rep.signable, rep.reasons)
+        self.assertEqual(rep.requirements[0].segments,
+                         [(1530, 1730, "covered", "urgent")])
+        self.assertIsNone(rep.requirements[0].earliest_gap)
+
+    def test_no_qualified_post_leaves_earliest_gap(self):
+        # 该段只承认非紧急岗位，而它正被急务抢走 -> 无人
+        rep = evaluate(self.rep, _duty_sheet(1530, 1730, ["nonurgent"]),
+                       replay_batch="B1", drill_ended=True, complete=True)
+        self.assertFalse(rep.signable)
+        self.assertEqual(rep.earliest_gap, 1530)
+        self.assertEqual(rep.requirements[0].segments,
+                         [(1530, 1730, "uncovered", None)])
+
+    def test_later_urgent_does_not_fill_earlier_interval(self):
+        # 合格急务更晚到达，原区间无人 -> 不能签完
+        rep = replay(self.cfg, [
+            {"at": 1000, "level": "low"},
+            {"at": 1800, "level": "high"},
+        ], mode="SAMPLE", base_dir=ROOT)
+        out = evaluate(rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="B1", drill_ended=True, complete=True)
+        self.assertEqual(out.earliest_gap, 1530)
+        self.assertFalse(out.signable)
+
+    def test_closed_facility_voids_service(self):
+        # 仅把该段复读台随设施停用：即便回放里急务在跑，也不准签
+        sheet = _duty_sheet(1530, 1730, ["urgent"],
+                            facilities={"repeater_bench": {"post": "urgent", "open": False}})
+        out = evaluate(self.rep, sheet, replay_batch="B1", drill_ended=True, complete=True)
+        self.assertEqual(out.closed_facilities, ["urgent"])
+        self.assertEqual(out.requirements[0].segments,
+                         [(1530, 1730, "uncovered", None)])
+        self.assertFalse(out.signable)
+
+    def test_post_qualified_only_in_first_half_earliest_gap(self):
+        # 连续两次抢占；非紧急岗位只在前半 [0,1700) 被承认为有资格
+        rep = replay(self.cfg, [
+            {"at": 1000, "level": "low"},
+            {"at": 1300, "level": "high"},
+            {"at": 1600, "level": "high"},
+        ], mode="SAMPLE", base_dir=ROOT)
+        sheet = _duty_sheet(
+            1110, 2110, ["nonurgent"],
+            positions={"nonurgent": {"qualified": [[0, 1700]]}},
+        )
+        out = evaluate(rep, sheet, replay_batch="B1", drill_ended=True, complete=True)
+        # 前半段真实服务且被承认；1530 起被抢占、且资格也已过期
+        self.assertEqual(out.effective["nonurgent"], [(1110, 1530)])
+        self.assertEqual(out.earliest_gap, 1530)
+        self.assertFalse(out.signable)
+
+    def test_batch_mismatch_blocks_signature_but_keeps_diagnostics(self):
+        out = evaluate(self.rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="OTHER", drill_ended=True, complete=True)
+        self.assertFalse(out.batch_ok)
+        self.assertFalse(out.signable)
+        self.assertTrue(any("批次不符" in r for r in out.reasons))
+        # 旧板端诊断仍可查：覆盖明细仍然算出来
+        self.assertEqual(out.requirements[0].segments,
+                         [(1530, 1730, "covered", "urgent")])
+
+    def test_signature_requires_drill_ended(self):
+        out = evaluate(self.rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="B1", drill_ended=False, complete=True)
+        self.assertTrue(out.can_continue)
+        self.assertFalse(out.signable)
+        with self.assertRaises(ValueError):
+            build_certificate(out)
+
+    def test_midway_known_until_marks_tail_undetermined(self):
+        out = evaluate(self.rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="B1", drill_ended=False, known_until=1600)
+        self.assertTrue(out.can_continue)       # 中途问能否继续：能
+        self.assertEqual(out.requirements[0].segments,
+                         [(1530, 1600, "covered", "urgent"),
+                          (1600, 1730, "undetermined", None)])
+        self.assertFalse(out.signable)
+
+    def test_midway_gap_stops_continuation(self):
+        out = evaluate(self.rep, _duty_sheet(1530, 1730, ["nonurgent"]),
+                       replay_batch="B1", known_until=1600)
+        self.assertFalse(out.can_continue)
+        self.assertEqual(out.earliest_gap, 1530)
+
+    def test_unresolved_record_is_undetermined_not_filled(self):
+        # 完整回放里仍有未落定记录：其时段标缺证，不代填为有人或无人
+        from fwstack.duty import evaluate as ev
+        from fwstack.interpreter import EventRecord, ReplayResult
+        fake = ReplayResult(
+            ok=True, mode="SAMPLE", stack_model=SHARED, peak_bytes=0,
+            capacity_bytes=704, overflow=False, finished_at=2000,
+            records=[EventRecord(0, "high", 100, started=1500, finished=None)],
+        )
+        out = ev(fake, _duty_sheet(1500, 2000, ["urgent"]),
+                 replay_batch="B1", drill_ended=True, complete=True)
+        self.assertEqual(out.requirements[0].segments,
+                         [(1500, 2000, "undetermined", None)])
+        self.assertFalse(out.signable)
+
+    def test_certificate_has_proof_segments(self):
+        out = evaluate(self.rep, _duty_sheet(1530, 1730, ["urgent"]),
+                       replay_batch="B1", drill_ended=True, complete=True)
+        cert = build_certificate(out)
+        self.assertEqual(cert["schema"], "fwstack/duty-cert/v1")
+        self.assertEqual(cert["batch"], "B1")
+        self.assertEqual(cert["requirements"][0]["segments"][0]["status"], "covered")
 
 
 if __name__ == "__main__":
